@@ -223,6 +223,10 @@ fn pg_array_parse_inner<'a>(
         .strip_prefix('{')
         .ok_or(JsonConversionError::UnbalancedArray)?;
 
+    if let Some(next) = pg_array.strip_prefix('}') {
+        return Ok(next.trim_start());
+    }
+
     let mut q = String::new();
 
     loop {
@@ -470,6 +474,15 @@ mod tests {
             ),
             json
         );
+    }
+
+    #[test]
+    fn test_empty_pg_arrays() {
+        for ty in [Type::TEXT_ARRAY, Type::BOOL_ARRAY, Type::INT4_ARRAY] {
+            assert_eq!(pg_text_to_json("{}", &ty), json!([]), "{ty:?}");
+        }
+        assert_eq!(pg_text_to_json(r#"{""}"#, &Type::TEXT_ARRAY), json!([""]));
+        assert_eq!(pg_text_to_json("{NULL}", &Type::TEXT_ARRAY), json!([null]));
     }
 
     #[test]
