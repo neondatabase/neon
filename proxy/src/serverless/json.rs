@@ -40,9 +40,19 @@ fn json_array_to_pg_array(value: &Value) -> Option<String> {
         // special care for nulls
         Value::Null => None,
 
-        // convert to text with escaping
-        // here string needs to be escaped, as it is part of the array
-        v @ (Value::Bool(_) | Value::Number(_) | Value::String(_)) => Some(v.to_string()),
+        v @ (Value::Bool(_) | Value::Number(_)) => Some(v.to_string()),
+        Value::String(s) => {
+            let mut quoted = String::with_capacity(s.len() + 2);
+            quoted.push('"');
+            for c in s.chars() {
+                if matches!(c, '\\' | '"') {
+                    quoted.push('\\');
+                }
+                quoted.push(c);
+            }
+            quoted.push('"');
+            Some(quoted)
+        }
         v @ Value::Object(_) => json_array_to_pg_array(&Value::String(v.to_string())),
 
         // recurse into array
@@ -427,6 +437,17 @@ mod tests {
         assert_eq!(
             pg_params,
             vec![Some(r#"{"{\"foo\":1}","{\"bar\":2}"}"#.to_owned())]
+        );
+    }
+
+    #[test]
+    fn test_json_array_preserves_control_characters() {
+        let pg_params = json_to_pg_text(vec![json!(["line1\nline2", "a\tb", "\r\u{0001}"])]);
+        assert_eq!(
+            pg_params,
+            vec![Some(
+                "{\"line1\nline2\",\"a\tb\",\"\r\u{0001}\"}".to_owned()
+            )]
         );
     }
 
