@@ -132,6 +132,17 @@ pub(crate) fn pg_text_row_to_json(
 //
 fn pg_text_to_json(output: ValueSer, val: &str, pg_type: &Type) -> Result<(), JsonConversionError> {
     if let Kind::Array(elem_type) = pg_type.kind() {
+        // int2vector and oidvector have Kind::Array in postgres-types, but Postgres
+        // formats them as space-separated values without braces (e.g. "2 3").
+        if matches!(*pg_type, Type::INT2_VECTOR | Type::OID_VECTOR) {
+            json::value_as_list!(|output| {
+                for item in val.split_ascii_whitespace() {
+                    pg_text_to_json(output.entry(), item, elem_type)?;
+                }
+            });
+            return Ok(());
+        }
+
         // todo: we should fetch this from postgres.
         let delimiter = ',';
 
@@ -569,5 +580,16 @@ mod tests {
             pt(r#"{{"{\"foo\": 1}", "{\"bar\": 2}"}}"#),
             json!([[{"foo": 1}, {"bar": 2}]])
         );
+    }
+
+    #[test]
+    fn test_pg_vector_parse() {
+        assert_eq!(pg_text_to_json("2 3", &Type::INT2_VECTOR), json!([2, 3]));
+        assert_eq!(pg_text_to_json("", &Type::INT2_VECTOR), json!([]));
+        assert_eq!(
+            pg_text_to_json("23 23", &Type::OID_VECTOR),
+            json!(["23", "23"])
+        );
+        assert_eq!(pg_text_to_json("", &Type::OID_VECTOR), json!([]));
     }
 }
