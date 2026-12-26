@@ -619,10 +619,11 @@ impl<'de> Deserialize<'de> for OneOrMany {
 }
 
 fn numeric_date_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SystemTime>, D::Error> {
-    <Option<u64>>::deserialize(d)?
+    <Option<f64>>::deserialize(d)?
         .map(|t| {
-            SystemTime::UNIX_EPOCH
-                .checked_add(Duration::from_secs(t))
+            Duration::try_from_secs_f64(t)
+                .ok()
+                .and_then(|dur| SystemTime::UNIX_EPOCH.checked_add(dur))
                 .ok_or_else(|| {
                     serde::de::Error::custom(format_args!("timestamp out of bounds: {t}"))
                 })
@@ -1378,5 +1379,35 @@ X0n5X2/pBLJzxZc62ccvZYVnctBiFs6HbSnxpuMQCfkt/BcR/ttIepBQQIW86wHL
             )
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn parse_fractional_numeric_date() {
+        let payload: JwtPayload<'_> = serde_json::from_value(json!({
+            "exp": 1793093479.5,
+            "nbf": 1793089868.25,
+        }))
+        .unwrap();
+        assert_eq!(
+            payload.expiration,
+            Some(SystemTime::UNIX_EPOCH + Duration::new(1793093479, 500_000_000))
+        );
+        assert_eq!(
+            payload.not_before,
+            Some(SystemTime::UNIX_EPOCH + Duration::new(1793089868, 250_000_000))
+        );
+
+        let payload_int: JwtPayload<'_> = serde_json::from_value(json!({
+            "exp": 1793093479,
+        }))
+        .unwrap();
+        assert_eq!(
+            payload_int.expiration,
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1793093479))
+        );
+        assert_eq!(payload_int.not_before, None);
+
+        assert!(serde_json::from_value::<JwtPayload<'_>>(json!({ "exp": -1.5 })).is_err());
+        assert!(serde_json::from_value::<JwtPayload<'_>>(json!({ "exp": 1e30 })).is_err());
     }
 }
