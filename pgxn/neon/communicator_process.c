@@ -197,7 +197,7 @@ pump_logging(struct LoggingReceiver *logging)
 	int			elevel;
 	int32		rc;
 	static uint64_t last_dropped_event_count = 0;
-	uint64_t		dropped_event_count;
+	uint64_t		dropped_event_count = last_dropped_event_count;
 	uint64_t		dropped_now;
 
 	for (;;)
