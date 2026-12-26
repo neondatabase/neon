@@ -158,4 +158,69 @@ mod tests {
         check(&pool, &scram_secret, b"password").await.unwrap();
         assert!(logs_contain("password validated from cache"));
     }
+
+    #[tokio::test]
+    async fn round_trip_saslprep_nbsp() {
+        run_round_trip_test("pass\u{00a0}word", "pass\u{00a0}word").await;
+        run_round_trip_test("pass\u{00a0}word", "pass word").await;
+        run_round_trip_test("pass word", "pass\u{00a0}word").await;
+    }
+
+    #[tokio::test]
+    async fn round_trip_saslprep_fullwidth() {
+        run_round_trip_test("\u{ff41}\u{ff42}\u{ff43}", "\u{ff41}\u{ff42}\u{ff43}").await;
+        run_round_trip_test("\u{ff41}\u{ff42}\u{ff43}", "abc").await;
+        run_round_trip_test("abc", "\u{ff41}\u{ff42}\u{ff43}").await;
+    }
+
+    #[tokio::test]
+    async fn round_trip_saslprep_decomposed_accent() {
+        run_round_trip_test("cafe\u{0301}", "cafe\u{0301}").await;
+        run_round_trip_test("cafe\u{0301}", "caf\u{00e9}").await;
+        run_round_trip_test("caf\u{00e9}", "cafe\u{0301}").await;
+    }
+
+    #[tokio::test]
+    async fn round_trip_saslprep_fallback() {
+        let pool = ThreadPool::new(1);
+
+        // Prohibited character (ASCII control char U+0007) causes SASLprep to fail
+        // and fall back to raw bytes without mapping U+00A0 to ASCII space.
+        let prohibited = "pass\u{0007}\u{00a0}word";
+        let scram_secret = ServerSecret::build(prohibited).await.unwrap();
+        check(&pool, &scram_secret, prohibited.as_bytes())
+            .await
+            .unwrap();
+        check(&pool, &scram_secret, "pass\u{0007} word".as_bytes())
+            .await
+            .unwrap_err();
+
+        // Invalid UTF-8 bytes fall back to raw bytes.
+        let raw = b"invalid\xff\xfeutf8";
+        let scram_secret =
+            ServerSecret::parse(&postgres_protocol::password::scram_sha_256(raw).await).unwrap();
+        check(&pool, &scram_secret, raw).await.unwrap();
+        check(&pool, &scram_secret, b"invalid\xffutf8")
+            .await
+            .unwrap_err();
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn password_cache_saslprep() {
+        let pool = ThreadPool::new(1);
+        let scram_secret = ServerSecret::build("caf\u{00e9}").await.unwrap();
+
+        // Decomposed form normalizes to precomposed form and populates cache
+        check(&pool, &scram_secret, "cafe\u{0301}".as_bytes())
+            .await
+            .unwrap();
+        assert!(logs_contain("storing cached password"));
+
+        // Precomposed form hits the cache
+        check(&pool, &scram_secret, "caf\u{00e9}".as_bytes())
+            .await
+            .unwrap();
+        assert!(logs_contain("password validated from cache"));
+    }
 }
