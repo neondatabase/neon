@@ -397,7 +397,14 @@ impl WalResidentTimeline {
         // Drop shared_state to release the lock, before calling wal_residence_guard().
         drop(shared_state);
 
-        let tli_copy = self.wal_residence_guard().await?;
+        let tli_copy = match self.wal_residence_guard().await {
+            Ok(guard) => guard,
+            Err(err) => {
+                let mut shared_state = self.write_shared_state().await;
+                shared_state.wal_removal_on_hold = false;
+                return Err(err);
+            }
+        };
         let from_to_segno = send_segments.then_some(from_segno..=upto_segno);
         let bctx = SnapshotContext {
             from_to_segno,
