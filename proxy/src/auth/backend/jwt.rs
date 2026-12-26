@@ -237,13 +237,14 @@ impl JwkCacheEntryLock {
         client: &reqwest_middleware::ClientWithMiddleware,
         endpoint: EndpointId,
         auth_rules: &F,
+        min_age: Duration,
     ) -> Result<Arc<JwkCacheEntry>, JwtError> {
         // double check that no one beat us to updating the cache.
         let now = Instant::now();
         let guard = self.cached.load_full();
         if let Some(cached) = guard {
             let last_update = now.duration_since(cached.last_retrieved);
-            if last_update < Duration::from_secs(300) {
+            if last_update < min_age {
                 return Ok(cached);
             }
         }
@@ -290,7 +291,9 @@ impl JwkCacheEntryLock {
         let Some(cached) = guard else {
             let _paused = ctx.latency_timer_pause(crate::metrics::Waiting::Compute);
             let permit = self.acquire_permit().await;
-            return self.renew_jwks(permit, ctx, client, endpoint, fetch).await;
+            return self
+                .renew_jwks(permit, ctx, client, endpoint, fetch, AUTO_RENEW)
+                .await;
         };
 
         let last_update = now.duration_since(cached.last_retrieved);
@@ -301,7 +304,9 @@ impl JwkCacheEntryLock {
             let permit = self.acquire_permit().await;
 
             // it's been too long since we checked the keys. wait for them to update.
-            return self.renew_jwks(permit, ctx, client, endpoint, fetch).await;
+            return self
+                .renew_jwks(permit, ctx, client, endpoint, fetch, AUTO_RENEW)
+                .await;
         }
 
         // every 5 minutes we should spawn a job to eagerly update the token.
@@ -315,7 +320,7 @@ impl JwkCacheEntryLock {
                 let ctx = ctx.clone();
                 tokio::spawn(async move {
                     if let Err(e) = entry
-                        .renew_jwks(permit, &ctx, &client, endpoint, &fetch)
+                        .renew_jwks(permit, &ctx, &client, endpoint, &fetch, AUTO_RENEW)
                         .await
                     {
                         tracing::warn!(error=?e, "could not fetch JWKs in background job");
@@ -367,16 +372,18 @@ impl JwkCacheEntryLock {
             .get_or_update_jwk_cache(ctx, client, endpoint.clone(), fetch)
             .await?;
 
-        // get the key from the JWKs if possible. If not, wait for the keys to update.
+        // get the key from the JWKs if possible. If not, wait for the keys to update once.
+        let mut attempted_renew = false;
         let (jwk, expected_audience) = loop {
             match guard.find_jwk_and_audience(&kid, role_name) {
                 Some(jwk) => break jwk,
-                None if guard.last_retrieved.elapsed() > MIN_RENEW => {
+                None if !attempted_renew && guard.last_retrieved.elapsed() > MIN_RENEW => {
+                    attempted_renew = true;
                     let _paused = ctx.latency_timer_pause(crate::metrics::Waiting::Compute);
 
                     let permit = self.acquire_permit().await;
                     guard = self
-                        .renew_jwks(permit, ctx, client, endpoint.clone(), fetch)
+                        .renew_jwks(permit, ctx, client, endpoint.clone(), fetch, MIN_RENEW)
                         .await?;
                 }
                 _ => return Err(JwtError::JwkNotFound),
@@ -1378,5 +1385,82 @@ X0n5X2/pBLJzxZc62ccvZYVnctBiFs6HbSnxpuMQCfkt/BcR/ttIepBQQIW86wHL
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn check_jwt_unknown_kid_renews_after_min_renew() {
+        let (rs1, jwk1) = new_rsa_jwk(RS1, "old".into());
+        let (rs2, jwk2) = new_rsa_jwk(RS2, "new".into());
+
+        let old_jwks = jose_jwk::JwkSet { keys: vec![jwk1] };
+        let new_jwks = jose_jwk::JwkSet { keys: vec![jwk2] };
+
+        let jwks_addr = jwks_server(move |path| match path {
+            "/old" => Some(serde_json::to_vec(&old_jwks).unwrap()),
+            "/new" => Some(serde_json::to_vec(&new_jwks).unwrap()),
+            _ => None,
+        })
+        .await;
+
+        let role_name = RoleName::from("authenticated");
+        let role = RoleNameInt::from(&role_name);
+        let endpoint = EndpointId::from("ep");
+
+        let old_fetch = Fetch(vec![AuthRule {
+            id: "rule".to_owned(),
+            jwks_url: format!("http://{jwks_addr}/old").parse().unwrap(),
+            audience: None,
+            role_names: vec![role],
+        }]);
+        let new_fetch = Fetch(vec![AuthRule {
+            id: "rule".to_owned(),
+            jwks_url: format!("http://{jwks_addr}/new").parse().unwrap(),
+            audience: None,
+            role_names: vec![role],
+        }]);
+
+        let jwk_cache = JwkCache::default();
+        let old_token = new_rsa_jwt("old".into(), rs1);
+        let new_token = new_rsa_jwt("new".into(), rs2);
+
+        // Prime cache with the old JWKS.
+        jwk_cache
+            .check_jwt(
+                &RequestContext::test(),
+                endpoint.clone(),
+                &role_name,
+                &old_fetch,
+                &old_token,
+            )
+            .await
+            .unwrap();
+
+        // Age the cached entry into the (MIN_RENEW, AUTO_RENEW) window.
+        let lock = jwk_cache
+            .map
+            .get(&(endpoint.clone(), role_name.clone()))
+            .unwrap()
+            .clone();
+        let current = lock.cached.load_full().unwrap();
+        lock.cached.swap(Some(Arc::new(JwkCacheEntry {
+            last_retrieved: Instant::now() - (MIN_RENEW + Duration::from_secs(5)),
+            key_sets: current.key_sets.clone(),
+        })));
+
+        // An unknown kid past MIN_RENEW must refresh auth rules instead of
+        // returning the stale cache entry or spinning until AUTO_RENEW.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            jwk_cache.check_jwt(
+                &RequestContext::test(),
+                endpoint,
+                &role_name,
+                &new_fetch,
+                &new_token,
+            ),
+        )
+        .await
+        .expect("check_jwt should not spin on unknown kid in (MIN_RENEW, AUTO_RENEW)")
+        .unwrap();
     }
 }
