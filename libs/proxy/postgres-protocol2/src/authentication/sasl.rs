@@ -18,10 +18,12 @@ pub const SCRAM_SHA_256: &str = "SCRAM-SHA-256";
 /// The identifier of the SCRAM-SHA-256-PLUS SASL authentication mechanism.
 pub const SCRAM_SHA_256_PLUS: &str = "SCRAM-SHA-256-PLUS";
 
-// since postgres passwords are not required to exclude saslprep-prohibited
-// characters or even be valid UTF8, we run saslprep if possible and otherwise
-// return the raw password.
-fn normalize(pass: &[u8]) -> Vec<u8> {
+/// Normalize a password using SASLprep (RFC 4013) if possible.
+///
+/// Since Postgres passwords are not required to exclude SASLprep-prohibited
+/// characters or even be valid UTF-8, this runs SASLprep if possible and
+/// otherwise returns the raw password bytes.
+pub fn normalize(pass: &[u8]) -> Vec<u8> {
     let pass = match str::from_utf8(pass) {
         Ok(pass) => pass,
         Err(_) => return pass.to_vec(),
@@ -510,5 +512,27 @@ mod test {
         assert_eq!(str::from_utf8(scram.message()).unwrap(), client_final);
 
         scram.finish(server_final.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn normalize_saslprep() {
+        // ASCII passes through unchanged
+        assert_eq!(normalize(b"foobar"), b"foobar");
+        // Non-ASCII space (U+00A0 NO-BREAK SPACE) maps to ASCII space (U+0020)
+        assert_eq!(normalize("pass\u{00a0}word".as_bytes()), b"pass word");
+        // Full-width Latin letters normalize via NFKC to ASCII
+        assert_eq!(normalize("\u{ff41}\u{ff42}\u{ff43}".as_bytes()), b"abc");
+        // Decomposed accent (e + U+0301) composes via NFKC to U+00E9
+        assert_eq!(
+            normalize("cafe\u{0301}".as_bytes()),
+            "caf\u{00e9}".as_bytes()
+        );
+        // Prohibited ASCII control char (U+0007) fails SASLprep -> raw bytes fallback
+        assert_eq!(
+            normalize("pass\u{0007}\u{00a0}word".as_bytes()),
+            "pass\u{0007}\u{00a0}word".as_bytes()
+        );
+        // Invalid UTF-8 fails UTF-8 decoding -> raw bytes fallback
+        assert_eq!(normalize(b"invalid\xff\xfeutf8"), b"invalid\xff\xfeutf8");
     }
 }

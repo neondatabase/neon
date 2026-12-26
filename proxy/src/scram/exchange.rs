@@ -98,11 +98,15 @@ pub(crate) async fn exchange(
     secret: &ServerSecret,
     password: &[u8],
 ) -> sasl::Result<sasl::Outcome<super::ScramKey>> {
+    // Postgres applies SASLprep (with raw-bytes fallback) when building SCRAM
+    // secrets and verifying cleartext passwords.
+    let password = postgres_protocol::authentication::sasl::normalize(password);
+
     if secret.iterations > CACHED_ROUNDS {
-        exchange_with_cache(pool, endpoint, role, secret, password).await
+        exchange_with_cache(pool, endpoint, role, secret, &password).await
     } else {
         let salt = BASE64_STANDARD.decode(&*secret.salt_base64)?;
-        let hash = derive_client_key(pool, endpoint, password, &salt, secret.iterations).await;
+        let hash = derive_client_key(pool, endpoint, &password, &salt, secret.iterations).await;
         Ok(validate_pbkdf2(secret, &hash))
     }
 }
