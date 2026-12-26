@@ -310,6 +310,7 @@ impl AzureBlobStorage {
             let mut next_marker = None;
 
             let mut timeout_try_cnt = 1;
+            let mut max_keys = max_keys.map(|mk| mk.get());
 
             'outer: loop {
                 let mut builder = builder.clone();
@@ -336,7 +337,6 @@ impl AzureBlobStorage {
                         Err(_elasped) => Err(DownloadError::Timeout),
                     }
                 });
-                let mut max_keys = max_keys.map(|mk| mk.get());
                 let next_item = tokio::select! {
                     op = response => op,
                     _ = cancel.cancelled() => Err(DownloadError::Cancelled),
