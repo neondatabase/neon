@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import psycopg2
+import pytest
 from fixtures.log_helper import log
 from fixtures.pg_version import PgVersion
 from fixtures.utils import wait_until
@@ -190,3 +192,36 @@ def test_privileged_role_override(neon_simple_env: NeonEnv, pg_version: PgVersio
             assert curr_val == (val,), (
                 f"Role attribute {attr} should be {val} instead of {curr_val}"
             )
+
+
+def test_restricted_set_role_neon_superuser(neon_simple_env: NeonEnv):
+    """
+    Ensure a restricted non-superuser login executing SET ROLE "neon_superuser"
+    inside an explicit transaction fails with SQLSTATE 42501
+    (insufficient_privilege) rather than XX000 (internal_error).
+    """
+    env = neon_simple_env
+    env.create_branch("test_restricted_set_role_neon_superuser")
+    ep = env.endpoints.create(
+        "test_restricted_set_role_neon_superuser",
+        update_catalog=True,
+    )
+    ep.start()
+    ep.wait_for_migrations()
+
+    with ep.cursor() as cur:
+        cur.execute("CREATE ROLE restricted_user LOGIN NOSUPERUSER PASSWORD 'secret'")
+
+    conn = ep.connect(dbname="postgres", user="restricted_user", password="secret")
+    conn.autocommit = False
+    try:
+        with conn.cursor() as cur:
+            with pytest.raises(psycopg2.errors.InsufficientPrivilege) as exc_info:
+                cur.execute('SET ROLE "neon_superuser"')
+            assert exc_info.value.pgcode == "42501"
+        conn.rollback()
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1")
+            assert cur.fetchone() == (1,)
+    finally:
+        conn.close()

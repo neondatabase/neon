@@ -828,6 +828,51 @@ HandleRename(RenameStmt *stmt)
 		return HandleRoleRename(stmt);
 }
 
+static void
+HandleVariableSet(VariableSetStmt *stmt)
+{
+	A_Const    *con;
+	const char *role_name;
+	Oid			roleid;
+
+	if (!IsTransactionState() || InLocalUserIdChange() || InSecurityRestrictedOperation())
+		return;
+
+	if (stmt->kind != VAR_SET_VALUE || stmt->name == NULL ||
+		pg_strcasecmp(stmt->name, "role") != 0)
+		return;
+
+	if (list_length(stmt->args) != 1 || !IsA(linitial(stmt->args), A_Const))
+		return;
+
+	con = castNode(A_Const, linitial(stmt->args));
+#if PG_MAJORVERSION_NUM >= 15
+	if (con->isnull)
+		return;
+#endif
+	if (!IsA(&con->val, String))
+		return;
+
+	role_name = strVal(&con->val);
+	if (!IsPrivilegedRole(role_name))
+		return;
+
+	roleid = get_role_oid(role_name, true);
+	if (!OidIsValid(roleid))
+		return;
+
+#if PG_MAJORVERSION_NUM >= 16
+	if (!member_can_set_role(GetSessionUserId(), roleid))
+#else
+	if (!is_member_of_role(GetSessionUserId(), roleid))
+#endif
+	{
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("permission denied to set role \"%s\"", role_name)));
+	}
+}
+
 
 /*
  * Support for Event Triggers.
@@ -1315,6 +1360,9 @@ NeonProcessUtility(
 			break;
 		case T_DropRoleStmt:
 			HandleDropRole(castNode(DropRoleStmt, parseTree));
+			break;
+		case T_VariableSetStmt:
+			HandleVariableSet(castNode(VariableSetStmt, parseTree));
 			break;
 		case T_CreateTableSpaceStmt:
 			if (!RegressTestMode)
