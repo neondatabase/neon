@@ -1,5 +1,4 @@
 use std::future::Future;
-use std::io::Write as _;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -16,7 +15,6 @@ use pprof::protos::Message as _;
 use routerify::ext::RequestExt;
 use routerify::{Middleware, RequestInfo, Router, RouterBuilder};
 use tokio::sync::{Mutex, Notify, mpsc};
-use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::io::ReaderStream;
 use tracing::{Instrument, debug, info, info_span, warn};
 use utils::auth::{AuthError, Claims, SwappableJwtAuth};
@@ -275,22 +273,12 @@ pub async fn prometheus_metrics_handler(
 
     let started_at = std::time::Instant::now();
 
-    let (tx, rx) = mpsc::channel(1);
-
-    let body = Body::wrap_stream(ReceiverStream::new(rx));
-
-    let mut writer = ChannelWriter::new(128 * 1024, tx);
-
     let encoder = TextEncoder::new();
-
-    let response = Response::builder()
-        .status(200)
-        .header(CONTENT_TYPE, encoder.format_type())
-        .body(body)
-        .unwrap();
+    let content_type = HeaderValue::from_str(encoder.format_type())
+        .map_err(|e| ApiError::InternalServerError(e.into()))?;
 
     let span = info_span!("blocking");
-    tokio::task::spawn_blocking(move || {
+    let body = tokio::task::spawn_blocking(move || {
         // there are situations where we lose scraped metrics under load, try to gather some clues
         // since all nodes are queried this, keep the message count low.
         let spawned_at = std::time::Instant::now();
@@ -307,18 +295,14 @@ pub async fn prometheus_metrics_handler(
 
         let gathered_at = std::time::Instant::now();
 
-        let res = encoder
-            .encode(&collected.metrics, &mut writer)
-            .and_then(|_| writer.flush().map_err(|e| e.into()));
+        let mut buffer = Vec::new();
+        let res = encoder.encode(&collected.metrics, &mut buffer);
 
-        // this instant is not when we finally got the full response sent, sending is done by hyper
-        // in another task.
         let encoded_at = std::time::Instant::now();
 
         let spawned_in = spawned_at - started_at;
         let collected_in = gathered_at - spawned_at;
-        // remove the wait time here in case the tcp connection was clogged
-        let encoded_in = encoded_at - gathered_at - writer.wait_time();
+        let encoded_in = encoded_at - gathered_at;
         let total = encoded_at - started_at;
 
         // HADRON
@@ -328,7 +312,7 @@ pub async fn prometheus_metrics_handler(
         match res {
             Ok(()) => {
                 tracing::info!(
-                    bytes = writer.flushed_bytes(),
+                    bytes = buffer.len(),
                     total_ms = total.as_millis(),
                     spawning_ms = spawned_in.as_millis(),
                     collection_ms = collected_in.as_millis(),
@@ -336,30 +320,29 @@ pub async fn prometheus_metrics_handler(
                     stalenss_ms = staleness_ms,
                     "responded /metrics"
                 );
+                Ok(buffer)
             }
             Err(e) => {
-                // there is a chance that this error is not the BrokenPipe we generate in the writer
-                // for "closed connection", but it is highly unlikely.
                 tracing::warn!(
-                    after_bytes = writer.flushed_bytes(),
+                    after_bytes = buffer.len(),
                     total_ms = total.as_millis(),
                     spawning_ms = spawned_in.as_millis(),
                     collection_ms = collected_in.as_millis(),
                     encoding_ms = encoded_in.as_millis(),
                     "failed to write out /metrics response: {e:?}"
                 );
-                // semantics of this error are quite... unclear. we want to error the stream out to
-                // abort the response to somehow notify the client that we failed.
-                //
-                // though, most likely the reason for failure is that the receiver is already gone.
-                drop(
-                    writer
-                        .tx
-                        .blocking_send(Err(std::io::ErrorKind::BrokenPipe.into())),
-                );
+                Err(ApiError::InternalServerError(e.into()))
             }
         }
-    });
+    })
+    .await
+    .map_err(|e| ApiError::InternalServerError(e.into()))??;
+
+    let response = Response::builder()
+        .status(200)
+        .header(CONTENT_TYPE, content_type)
+        .body(Body::from(body))
+        .unwrap();
 
     Ok(response)
 }
@@ -756,5 +739,35 @@ mod tests {
         let header_val = resp.headers().get(&X_REQUEST_ID_HEADER);
 
         assert_ne!(header_val, None, "response header should NOT be empty");
+    }
+
+    #[test]
+    fn test_prometheus_metrics_handler_does_not_starve_blocking_pool() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let req = Request::default();
+            let resp = prometheus_metrics_handler(req, true).await.unwrap();
+            assert_eq!(resp.status(), hyper::StatusCode::OK);
+
+            // Keep the response body unconsumed while running an unrelated blocking task.
+            // With max_blocking_threads(1), this would time out if /metrics still held
+            // a blocking thread waiting for the client to drain the body.
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                tokio::task::spawn_blocking(|| ()),
+            )
+            .await
+            .expect("blocking pool starved by unconsumed /metrics response")
+            .unwrap();
+
+            // Draining the response body afterwards should still return non-empty metrics.
+            let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+            assert!(!body.is_empty(), "/metrics response body should not be empty");
+        });
     }
 }
