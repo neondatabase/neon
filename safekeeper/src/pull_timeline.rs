@@ -2,6 +2,7 @@ use std::cmp::min;
 use std::io::{self, ErrorKind};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
@@ -445,6 +446,28 @@ pub struct DebugDumpResponse {
     pub config: debug_dump::Config,
 }
 
+/// Connect timeout for peer safekeeper HTTP requests during timeline pull.
+const PULL_TIMELINE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Read timeout for peer safekeeper HTTP responses (headers and stream chunks).
+const PULL_TIMELINE_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum time to wait for all peers to report timeline status when
+/// `wait_for_peer_timeline_status` is enabled.
+const PEER_STATUS_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn build_pull_http_client(
+    ssl_ca_certs: Vec<Certificate>,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> std::result::Result<reqwest::Client, reqwest::Error> {
+    let mut http_client = reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout);
+    for ssl_ca_cert in ssl_ca_certs {
+        http_client = http_client.add_root_certificate(ssl_ca_cert);
+    }
+    http_client.build()
+}
+
 /// Find the most advanced safekeeper and pull timeline from it.
 pub async fn handle_request(
     request: PullTimelineRequest,
@@ -492,13 +515,12 @@ pub async fn handle_request(
         });
     }
 
-    let mut http_client = reqwest::Client::builder();
-    for ssl_ca_cert in ssl_ca_certs {
-        http_client = http_client.add_root_certificate(ssl_ca_cert);
-    }
-    let http_client = http_client
-        .build()
-        .map_err(|e| ApiError::InternalServerError(e.into()))?;
+    let http_client = build_pull_http_client(
+        ssl_ca_certs,
+        PULL_TIMELINE_CONNECT_TIMEOUT,
+        PULL_TIMELINE_READ_TIMEOUT,
+    )
+    .map_err(|e| ApiError::InternalServerError(e.into()))?;
 
     let http_hosts = request.http_hosts.clone();
 
@@ -555,6 +577,7 @@ pub async fn handle_request(
             )));
         }
     } else {
+        let deadline = Instant::now() + PEER_STATUS_WAIT_TIMEOUT;
         let mut retry = true;
         // We must get status from all other peers.
         // Otherwise, we may run into split-brain scenario.
@@ -608,7 +631,15 @@ pub async fn handle_request(
                     }
                 }
             }
-            sleep(std::time::Duration::from_millis(100)).await;
+            if retry {
+                if Instant::now() >= deadline {
+                    return Err(ApiError::InternalServerError(anyhow!(
+                        "timed out after {:?} waiting for timeline status from all peer safekeepers",
+                        PEER_STATUS_WAIT_TIMEOUT
+                    )));
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
         }
     }
 
@@ -783,4 +814,38 @@ async fn pull_timeline(
     Ok(PullTimelineResponse {
         safekeeper_host: Some(host),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_pull_http_client_times_out_on_unresponsive_peer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Accept the TCP connection and hold it open without sending a response,
+        // simulating an unresponsive peer safekeeper.
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let client = build_pull_http_client(
+            Vec::new(),
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        )
+        .unwrap();
+
+        let err = client
+            .get(format!("http://{addr}/v1/tenant/0/timeline/0"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(err.is_timeout(), "expected timeout error, got: {err:?}");
+
+        server.abort();
+    }
 }
