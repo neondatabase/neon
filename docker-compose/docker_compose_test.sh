@@ -5,7 +5,7 @@
 # Repeats the process for all currenly supported Postgres versions.
 
 # Implicitly accepts `REPOSITORY` and `TAG` env vars that are passed into the compose file
-# Their defaults point at DockerHub `neondatabase/neon:latest` image.`,
+# Their defaults point at ghcr.io/neondatabase/neon:latest image.`,
 # to verify custom image builds (e.g pre-published ones).
 #
 # A test script for postgres extensions
