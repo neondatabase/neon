@@ -9,7 +9,7 @@ use std::process::Child;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use compute_api::responses::TlsConfig;
 use compute_api::spec::{
     Database, DatabricksSettings, GenericOption, GenericOptions, PgIdent, Role,
@@ -436,13 +436,45 @@ pub fn wait_for_postgres(pg: &mut Child, pgdata: &Path) -> Result<()> {
 }
 
 /// Remove `pgdata` directory and create it again with right permissions.
+///
+/// If the directory exists but cannot itself be removed (e.g. it is a mount point or its parent
+/// is not writable), its contents are removed and the directory is kept.
 pub fn create_pgdata(pgdata: &str) -> Result<()> {
-    // Ignore removal error, likely it is a 'No such file or directory (os error 2)'.
-    // If it is something different then create_dir() will error out anyway.
-    let _ok = fs::remove_dir_all(pgdata);
-    fs::create_dir(pgdata)?;
-    fs::set_permissions(pgdata, fs::Permissions::from_mode(0o700))?;
+    match fs::symlink_metadata(pgdata) {
+        Ok(meta) if meta.is_dir() => {
+            if let Err(e) = fs::remove_dir_all(pgdata) {
+                info!("could not remove pgdata directory {pgdata}, clearing its contents: {e}");
+                clear_dir_contents(Path::new(pgdata))?;
+            } else {
+                fs::create_dir(pgdata)
+                    .with_context(|| format!("failed to create pgdata directory {pgdata}"))?;
+            }
+        }
+        Ok(_) => bail!("pgdata path {pgdata} exists and is not a directory"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(pgdata)
+                .with_context(|| format!("failed to create pgdata directory {pgdata}"))?;
+        }
+        Err(e) => return Err(e).with_context(|| format!("failed to stat pgdata {pgdata}")),
+    }
+    fs::set_permissions(pgdata, fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("failed to set permissions on pgdata {pgdata}"))?;
 
+    Ok(())
+}
+
+/// Remove everything inside `dir`, keeping `dir` itself. Symlinks are removed, not followed.
+fn clear_dir_contents(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir).with_context(|| format!("failed to read {}", dir.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        let res = if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        res.with_context(|| format!("failed to remove {}", path.display()))?;
+    }
     Ok(())
 }
 
@@ -623,4 +655,116 @@ pub fn postgres_conf_for_db(connstr: &url::Url, dbname: &str) -> Result<Config> 
     let mut conf = Config::from_str(connstr.as_str())?;
     conf.dbname(dbname);
     Ok(conf)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "compute_tools_pg_helpers_{name}_{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn populate(dir: &Path) {
+        fs::write(dir.join("PG_VERSION"), "17").unwrap();
+        fs::create_dir_all(dir.join("base/1")).unwrap();
+        fs::write(dir.join("base/1/1234"), "x").unwrap();
+    }
+
+    #[test]
+    fn create_pgdata_nonexistent() {
+        let tmp = TempDir::new("nonexistent");
+        let pgdata = tmp.0.join("pgdata");
+        create_pgdata(pgdata.to_str().unwrap()).unwrap();
+        assert!(pgdata.is_dir());
+        assert_eq!(mode(&pgdata), 0o700);
+    }
+
+    #[test]
+    fn create_pgdata_existing_empty() {
+        let tmp = TempDir::new("empty");
+        let pgdata = tmp.0.join("pgdata");
+        fs::create_dir(&pgdata).unwrap();
+        create_pgdata(pgdata.to_str().unwrap()).unwrap();
+        assert_eq!(fs::read_dir(&pgdata).unwrap().count(), 0);
+        assert_eq!(mode(&pgdata), 0o700);
+    }
+
+    #[test]
+    fn create_pgdata_existing_with_stale_contents() {
+        let tmp = TempDir::new("stale");
+        let pgdata = tmp.0.join("pgdata");
+        fs::create_dir(&pgdata).unwrap();
+        populate(&pgdata);
+        create_pgdata(pgdata.to_str().unwrap()).unwrap();
+        assert_eq!(fs::read_dir(&pgdata).unwrap().count(), 0);
+        assert_eq!(mode(&pgdata), 0o700);
+    }
+
+    #[test]
+    fn create_pgdata_existing_file_errors() {
+        let tmp = TempDir::new("file");
+        let pgdata = tmp.0.join("pgdata");
+        fs::write(&pgdata, "not a dir").unwrap();
+        assert!(create_pgdata(pgdata.to_str().unwrap()).is_err());
+        assert!(pgdata.is_file());
+    }
+
+    #[test]
+    fn create_pgdata_symlink_not_followed() {
+        let tmp = TempDir::new("symlink");
+        let target = tmp.0.join("target");
+        fs::create_dir(&target).unwrap();
+        populate(&target);
+        let pgdata = tmp.0.join("pgdata");
+        symlink(&target, &pgdata).unwrap();
+        assert!(create_pgdata(pgdata.to_str().unwrap()).is_err());
+        assert!(target.join("PG_VERSION").exists());
+    }
+
+    #[test]
+    fn clear_dir_contents_keeps_dir() {
+        let tmp = TempDir::new("clear");
+        let dir = tmp.0.join("dir");
+        fs::create_dir(&dir).unwrap();
+        populate(&dir);
+        let outside = tmp.0.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), "x").unwrap();
+        symlink(&outside, dir.join("link")).unwrap();
+
+        clear_dir_contents(&dir).unwrap();
+        assert!(dir.is_dir());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        assert!(outside.join("keep").exists());
+    }
+
+    #[test]
+    fn clear_dir_contents_missing_dir_errors() {
+        let tmp = TempDir::new("clear_missing");
+        assert!(clear_dir_contents(&tmp.0.join("missing")).is_err());
+    }
 }
