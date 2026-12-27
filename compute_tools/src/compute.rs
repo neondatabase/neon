@@ -23,7 +23,7 @@ use postgres::error::SqlState;
 use remote_storage::{DownloadError, RemotePath};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::str::FromStr;
@@ -1198,23 +1198,9 @@ impl ComputeNode {
             .map(|s| s.timeline_id)
     }
 
-    // Remove `pgdata` directory and create it again with right permissions.
+    // Remove `pgdata` directory contents and make sure the directory exists with right permissions.
     fn create_pgdata(&self) -> Result<()> {
-        // Ignore removal error, likely it is a 'No such file or directory (os error 2)'.
-        // If it is something different then create_dir() will error out anyway.
-        let pgdata = &self.params.pgdata;
-        let _ok = fs::remove_dir_all(pgdata);
-        if self.params.lakebase_mode {
-            // Ignore creation errors if the directory already exists (e.g. mounting it ahead of time).
-            // If it is something different then PG startup will error out anyway.
-            let _ok = fs::create_dir(pgdata);
-        } else {
-            fs::create_dir(pgdata)?;
-        }
-
-        fs::set_permissions(pgdata, fs::Permissions::from_mode(0o700))?;
-
-        Ok(())
+        create_pgdata(&self.params.pgdata)
     }
 
     /// Fetches a basebackup from the Pageserver using the compute state's Pageserver connstring and
