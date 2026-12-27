@@ -1,37 +1,42 @@
+# RustFS replaces MinIO here because MinIO community images are no longer
+# published. Any S3 compatible store works.
 services:
-  minio:
+  rustfs:
     restart: always
-    image: quay.io/minio/minio:RELEASE.2022-10-20T00-55-09Z
+    image: rustfs/rustfs:1.1.0
     ports:
       - 9000:9000
       - 9001:9001
     environment:
-      - MINIO_ROOT_USER=minio
-      - MINIO_ROOT_PASSWORD=password
-    command: server /data --address :9000 --console-address ":9001"
+      - RUSTFS_ACCESS_KEY=minioadmin
+      - RUSTFS_SECRET_KEY=password
+      - RUSTFS_ADDRESS=0.0.0.0:9000
+      - RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001
+      - RUSTFS_CONSOLE_ENABLE=true
+      # Must match bucket_region in the pageserver and safekeeper config.
+      - RUSTFS_REGION=eu-north-1
+    volumes:
+      - rustfs_data:/data
 
-  minio_create_buckets:
-    image: minio/mc
+  create_bucket:
+    image: python:3.12-slim-bookworm
     environment:
-      - MINIO_ROOT_USER=minio
-      - MINIO_ROOT_PASSWORD=password
-    entrypoint:
-      - "/bin/sh"
-      - "-c"
-    command:
-      - "until (/usr/bin/mc alias set minio http://minio:9000 $$MINIO_ROOT_USER $$MINIO_ROOT_PASSWORD) do
-             echo 'Waiting to start minio...' && sleep 1;
-         done;
-         /usr/bin/mc mb minio/neon --region=eu-north-1;
-         exit 0;"
+      - AWS_ACCESS_KEY_ID=minioadmin
+      - AWS_SECRET_ACCESS_KEY=password
+      - S3_ENDPOINT=http://rustfs:9000
+      - S3_BUCKET=neon
+      - S3_REGION=eu-north-1
+    volumes:
+      - ./create_bucket.py:/create_bucket.py:ro
+    command: python3 /create_bucket.py
     depends_on:
-      - minio
+      - rustfs
 
   pageserver:
     restart: always
     image: ${REPOSITORY:-ghcr.io/neondatabase}/neon:${TAG:-latest}
     environment:
-      - AWS_ACCESS_KEY_ID=minio
+      - AWS_ACCESS_KEY_ID=minioadmin
       - AWS_SECRET_ACCESS_KEY=password
       #- RUST_BACKTRACE=1
     ports:
@@ -41,7 +46,7 @@ services:
       - ./pageserver_config:/data/.neon/
     depends_on:
       - storage_broker
-      - minio_create_buckets
+      - create_bucket
 
   safekeeper1:
     restart: always
@@ -50,7 +55,7 @@ services:
       - SAFEKEEPER_ADVERTISE_URL=safekeeper1:5454
       - SAFEKEEPER_ID=1
       - BROKER_ENDPOINT=http://storage_broker:50051
-      - AWS_ACCESS_KEY_ID=minio
+      - AWS_ACCESS_KEY_ID=minioadmin
       - AWS_SECRET_ACCESS_KEY=password
       #- RUST_BACKTRACE=1
     ports:
@@ -65,13 +70,13 @@ services:
                     --id=$$SAFEKEEPER_ID
                     --broker-endpoint=$$BROKER_ENDPOINT
                     -D /data
-                    --remote-storage=\"{endpoint='http://minio:9000',
+                    --remote-storage=\"{endpoint='http://rustfs:9000',
                                         bucket_name='neon',
                                         bucket_region='eu-north-1',
                                         prefix_in_bucket='/safekeeper/'}\""
     depends_on:
       - storage_broker
-      - minio_create_buckets
+      - create_bucket
 
   safekeeper2:
     restart: always
@@ -80,7 +85,7 @@ services:
       - SAFEKEEPER_ADVERTISE_URL=safekeeper2:5454
       - SAFEKEEPER_ID=2
       - BROKER_ENDPOINT=http://storage_broker:50051
-      - AWS_ACCESS_KEY_ID=minio
+      - AWS_ACCESS_KEY_ID=minioadmin
       - AWS_SECRET_ACCESS_KEY=password
       #- RUST_BACKTRACE=1
     ports:
@@ -95,13 +100,13 @@ services:
                     --id=$$SAFEKEEPER_ID
                     --broker-endpoint=$$BROKER_ENDPOINT
                     -D /data
-                    --remote-storage=\"{endpoint='http://minio:9000',
+                    --remote-storage=\"{endpoint='http://rustfs:9000',
                                         bucket_name='neon',
                                         bucket_region='eu-north-1',
                                         prefix_in_bucket='/safekeeper/'}\""
     depends_on:
       - storage_broker
-      - minio_create_buckets
+      - create_bucket
 
   safekeeper3:
     restart: always
@@ -110,7 +115,7 @@ services:
       - SAFEKEEPER_ADVERTISE_URL=safekeeper3:5454
       - SAFEKEEPER_ID=3
       - BROKER_ENDPOINT=http://storage_broker:50051
-      - AWS_ACCESS_KEY_ID=minio
+      - AWS_ACCESS_KEY_ID=minioadmin
       - AWS_SECRET_ACCESS_KEY=password
       #- RUST_BACKTRACE=1
     ports:
@@ -125,13 +130,13 @@ services:
                     --id=$$SAFEKEEPER_ID
                     --broker-endpoint=$$BROKER_ENDPOINT
                     -D /data
-                    --remote-storage=\"{endpoint='http://minio:9000',
+                    --remote-storage=\"{endpoint='http://rustfs:9000',
                                         bucket_name='neon',
                                         bucket_region='eu-north-1',
                                         prefix_in_bucket='/safekeeper/'}\""
     depends_on:
       - storage_broker
-      - minio_create_buckets
+      - create_bucket
 
   storage_broker:
     restart: always
@@ -208,3 +213,6 @@ services:
       - sleep 3600
     depends_on:
       - compute1
+
+volumes:
+  rustfs_data:
