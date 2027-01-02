@@ -600,6 +600,13 @@ impl GlobalTimelines {
 
                 Ok(TimelineDeleteResult { dir_existed })
             }
+            Err(TimelineError::CreationInProgress(_)) => {
+                // Another task is creating or pulling this timeline. Deleting its
+                // directory or replacing its CreationInProgress entry with a
+                // tombstone would make that task panic when it finishes, and could
+                // drop a timeline with a higher generation. Let the caller retry.
+                return Err(DeleteOrExcludeError::CreationInProgress(*ttid));
+            }
             Err(_) => {
                 // Timeline is not memory, but it may still exist on disk in broken state.
                 let dir_path = get_timeline_dir(self.state.lock().unwrap().conf.as_ref(), ttid);
