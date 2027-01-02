@@ -316,6 +316,8 @@ pub enum DeleteOrExcludeError {
         requested: membership::Configuration,
         current: membership::Configuration,
     },
+    #[error("timeline {0} creation is in progress, retry later")]
+    CreationInProgress(TenantTimelineId),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
@@ -328,6 +330,9 @@ impl From<DeleteOrExcludeError> for ApiError {
                 requested: _,
                 current: _,
             } => ApiError::Conflict(de.to_string()),
+            DeleteOrExcludeError::CreationInProgress(_) => {
+                ApiError::ResourceUnavailable(de.to_string().into())
+            }
             DeleteOrExcludeError::Other(e) => ApiError::InternalServerError(e),
         }
     }
