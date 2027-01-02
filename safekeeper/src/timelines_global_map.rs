@@ -133,6 +133,12 @@ impl GlobalTimelinesState {
 
     fn delete(&mut self, ttid: TenantTimelineId, generation: Option<SafekeeperGeneration>) {
         self.timelines.remove(&ttid);
+        // A concurrent Delete and Exclude can both finish here. Never weaken an
+        // existing tombstone: a permanent one must stay permanent.
+        let generation = match self.timeline_tombstones.get(&ttid) {
+            Some(existing) => merge_tombstone_generation(existing.generation, generation),
+            None => generation,
+        };
         self.timeline_tombstones
             .insert(ttid, TimelineTombstone::new(generation));
     }
@@ -761,6 +767,18 @@ struct TimelineTombstone {
     generation: Option<SafekeeperGeneration>,
 }
 
+/// Combine two tombstone generations so the result blocks at least as much as
+/// either: `None` (permanent) wins, otherwise the higher generation is kept.
+fn merge_tombstone_generation(
+    a: Option<SafekeeperGeneration>,
+    b: Option<SafekeeperGeneration>,
+) -> Option<SafekeeperGeneration> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        _ => None,
+    }
+}
+
 impl TimelineTombstone {
     fn new(generation: Option<SafekeeperGeneration>) -> Self {
         TimelineTombstone {
@@ -772,5 +790,19 @@ impl TimelineTombstone {
     /// Check if the timeline is still valid for the given generation.
     fn is_valid(&self, generation: SafekeeperGeneration) -> bool {
         self.generation.is_none_or(|g| g >= generation)
+    }
+}
+
+#[cfg(test)]
+mod tombstone_tests {
+    use super::*;
+
+    #[test]
+    fn merged_tombstone_never_weakens() {
+        let g = SafekeeperGeneration::new;
+        assert_eq!(merge_tombstone_generation(None, Some(g(3))), None);
+        assert_eq!(merge_tombstone_generation(Some(g(3)), None), None);
+        assert_eq!(merge_tombstone_generation(Some(g(2)), Some(g(5))), Some(g(5)));
+        assert_eq!(merge_tombstone_generation(Some(g(5)), Some(g(2))), Some(g(5)));
     }
 }
